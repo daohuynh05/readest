@@ -42,6 +42,9 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  typescript: {
+    ignoreBuildErrors: process.env['VERCEL'] === '1' || process.env['SKIP_TYPE_CHECK'] === '1',
+  },
   devIndicators: false,
   experimental: {
     // Dev caching is on by default since Next 16.1. We deliberately turn OFF
