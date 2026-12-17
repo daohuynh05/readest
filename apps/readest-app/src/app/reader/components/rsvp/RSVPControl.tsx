@@ -18,11 +18,13 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
 import {
   RSVPController,
+  RsvpPosition,
   RsvpStartChoice,
   RsvpState,
   RsvpStopPosition,
   buildRsvpExitConfigUpdate,
 } from '@/services/rsvp';
+import { XCFI } from '@/utils/xcfi';
 import { eventDispatcher } from '@/utils/event';
 import { buildRsvpTtsSpeakDetail } from './rsvpTts';
 import { getBaseFontFamily } from '@/utils/style';
@@ -389,6 +391,125 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
     }
     tempHighlightRef.current = null;
   }, [bookKey, getView]);
+
+  // Apply a visible full-sentence highlight marking where RSVP last stopped
+  const applyRsvpSentenceHighlight = useCallback(
+    (view: FoliateView, cfi: string, text: string) => {
+      if (tempHighlightRef.current?.cfi === cfi) return;
+      removeRsvpHighlight();
+      const highlight: BookNote = {
+        id: `rsvp-last-${bookKey}`,
+        type: 'annotation',
+        cfi,
+        text,
+        style: 'highlight',
+        color: 'blue',
+        note: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      tempHighlightRef.current = highlight;
+      try {
+        view.addAnnotation(highlight);
+      } catch {
+        // Ignore if overlay is not ready yet
+      }
+    },
+    [bookKey, removeRsvpHighlight],
+  );
+
+  // Save active RSVP position immediately when hiding/closing the tab (especially mobile)
+  useEffect(() => {
+    if (!isActive) return;
+    const flushPosition = () => {
+      controllerRef.current?.saveCurrentPosition();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPosition();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', flushPosition);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', flushPosition);
+    };
+  }, [isActive]);
+
+  // Restore the full-sentence RSVP highlight whenever the reader loads or navigates
+  // to the section where the user last stopped speed reading.
+  const sectionHref = useBookProgressValue(bookKey, (p) => p.sectionHref);
+  useEffect(() => {
+    if (isActive) return;
+    const view = getView(bookKey);
+    const currentLocation = getProgress(bookKey)?.location;
+    if (!view || !currentLocation) return;
+
+    const bookId = bookKey.split('-')[0] || bookKey;
+    let localPos: RsvpPosition | null = null;
+    try {
+      const raw = localStorage.getItem(`readest_rsvp_position_${bookId}`);
+      if (raw) localPos = JSON.parse(raw) as RsvpPosition;
+    } catch {
+      localPos = null;
+    }
+    const configPos = getConfig(bookKey)?.rsvpPosition as RsvpPosition | undefined;
+    const savedPos =
+      localPos && configPos
+        ? (localPos.updatedAt ?? 0) >= (configPos.updatedAt ?? 0)
+          ? localPos
+          : configPos
+        : (localPos ?? configPos ?? null);
+
+    if (!savedPos?.cfi) return;
+
+    let savedSpine = -1;
+    let currentSpine = -1;
+    try {
+      savedSpine = XCFI.extractSpineIndex(savedPos.sentenceCfi || savedPos.cfi);
+      currentSpine = XCFI.extractSpineIndex(currentLocation);
+    } catch {
+      return;
+    }
+    if (savedSpine < 0 || savedSpine !== currentSpine) return;
+
+    if (savedPos.sentenceCfi) {
+      applyRsvpSentenceHighlight(
+        view,
+        savedPos.sentenceCfi,
+        savedPos.contextSnippet || savedPos.wordText || '',
+      );
+      return;
+    }
+
+    // Fallback: expand word CFI to full sentence if sentenceCfi wasn't stored yet
+    try {
+      const resolved = view.resolveCFI?.(savedPos.cfi);
+      const contents = view.renderer.getContents?.();
+      const content = contents?.find((c) => c.index === savedSpine);
+      const doc = content?.doc;
+      if (resolved?.anchor && doc) {
+        const anchorResult = resolved.anchor(doc);
+        let range: Range | null = null;
+        if (anchorResult instanceof Range) {
+          range = anchorResult;
+        } else if (anchorResult instanceof Node) {
+          range = doc.createRange();
+          range.selectNodeContents(anchorResult);
+        }
+        if (range) {
+          const sentenceRange = expandRangeToSentence(range, doc);
+          const sentenceCfi = view.getCFI(savedSpine, sentenceRange);
+          if (sentenceCfi) {
+            applyRsvpSentenceHighlight(view, sentenceCfi, sentenceRange.toString());
+          }
+        }
+      }
+    } catch {
+      // Ignore resolution errors while section is still settling
+    }
+  }, [isActive, bookKey, sectionHref, getView, getProgress, getConfig, applyRsvpSentenceHighlight]);
 
   // Clean up controller and highlight on unmount
   useEffect(() => {
@@ -818,13 +939,12 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
         });
       }
 
-      // Seed localStorage from cloud-synced BookConfig so a fresh cross-device
-      // rsvpPosition can override a stale local entry. seedPosition guards against
-      // a corrupt synced pair (rsvpPosition.cfi in a different chapter than location).
+      // Seed localStorage from cloud-synced BookConfig without wiping saved RSVP
+      // progress when the user simply browsed to another chapter in normal mode.
       const config = getConfig(bookKey);
       const configPos = config?.rsvpPosition;
       if (configPos) {
-        controller.seedPosition(configPos, config?.location ?? progress?.location ?? null);
+        controller.seedPosition(configPos);
       }
 
       // Set current CFI for position tracking
@@ -876,27 +996,43 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
       if (!controller) return;
 
       // Handler for when we need to navigate to a different section for resume
-      const handleNavigateToResume = (e: Event) => {
+      const handleNavigateToResume = async (e: Event) => {
         const { cfi } = (e as CustomEvent<{ cfi: string }>).detail;
         controller.removeEventListener('rsvp-navigate-to-resume', handleNavigateToResume);
 
         if (view && cfi) {
-          // Navigate to the saved position's section
-          view.goTo(cfi);
+          let targetSpine = -1;
+          try {
+            targetSpine = XCFI.extractSpineIndex(cfi);
+          } catch {
+            targetSpine = -1;
+          }
 
-          // Wait for navigation, then start RSVP — start() handles word extraction
-          // and position recovery from storage directly, so loadNextPageContent()
-          // must not be called here (it would clear the saved position first)
-          setTimeout(() => {
-            const progress = getProgress(bookKey);
-            if (progress?.location) {
-              controller.setCurrentCfi(progress.location);
-            }
-            rsvpSectionRef.current = view.renderer.primaryIndex;
-            rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
-            controller.start();
-            setIsActive(true);
-          }, 500);
+          // Await navigation to the saved position's section so the target document
+          // is actually loaded before extracting words and matching the saved CFI.
+          try {
+            await view.goTo(cfi);
+          } catch {
+            // Continue and let the readiness check handle fallback
+          }
+
+          const deadline = Date.now() + 1500;
+          while (Date.now() < deadline) {
+            const contents = view.renderer.getContents?.() ?? [];
+            const ready =
+              targetSpine >= 0
+                ? contents.some((c) => c.index === targetSpine && c.doc?.body?.textContent?.trim())
+                : contents.some((c) => c.doc?.body?.textContent?.trim());
+            if (ready) break;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+
+          const progress = getProgress(bookKey);
+          controller.setCurrentCfi(progress?.location || cfi);
+          rsvpSectionRef.current = targetSpine >= 0 ? targetSpine : view.renderer.primaryIndex;
+          rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
+          controller.start();
+          setIsActive(true);
         }
       };
 
@@ -980,24 +1116,8 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
                   const sentenceText = sentenceRange.toString();
 
                   if (sentenceCfi) {
-                    // Remove any previous RSVP highlight
-                    removeRsvpHighlight();
-
-                    // Create a persistent highlight for the sentence
-                    const highlight: BookNote = {
-                      id: `rsvp-temp-${Date.now()}`,
-                      type: 'annotation',
-                      cfi: sentenceCfi,
-                      text: sentenceText,
-                      style: 'underline',
-                      color: themeCode.primary,
-                      note: '',
-                      createdAt: Date.now(),
-                      updatedAt: Date.now(),
-                    };
-
-                    tempHighlightRef.current = highlight;
-                    view.addAnnotation(highlight);
+                    applyRsvpSentenceHighlight(view, sentenceCfi, sentenceText);
+                    controller.updateStoredSentenceCfi(sentenceCfi);
                   }
                 }
               }
@@ -1036,11 +1156,10 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
     envConfig,
     getConfig,
     getView,
-    removeRsvpHighlight,
+    applyRsvpSentenceHighlight,
     saveConfig,
     setConfig,
     settings,
-    themeCode.primary,
   ]);
 
   const handleChapterSelect = useCallback(
@@ -1125,7 +1244,6 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
 
   // Get current chapter info — reactive subscription so the RSVP overlay's
   // chapter pointer follows the chapter; a turn within one re-renders nothing.
-  const sectionHref = useBookProgressValue(bookKey, (p) => p.sectionHref);
   const bookData = getBookData(bookKey);
   const chapters = bookData?.bookDoc?.toc || [];
   const currentChapterHref = rsvpChapterHrefRef.current ?? sectionHref ?? null;

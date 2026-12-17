@@ -79,9 +79,15 @@ const RSVPStartDialog: React.FC<RSVPStartDialogProps> = ({ startChoice, onSelect
               >
                 <IoBookmark size={24} />
               </div>
-              <div>
+              <div className='min-w-0 flex-1'>
                 <div className='font-semibold'>{_('Resume')}</div>
-                <div className='text-sm opacity-60'>{_('Continue from where you left off')}</div>
+                {startChoice.savedSnippet ? (
+                  <div className='truncate text-sm opacity-60'>
+                    &quot;...{startChoice.savedSnippet}...&quot;
+                  </div>
+                ) : (
+                  <div className='text-sm opacity-60'>{_('Continue from where you left off')}</div>
+                )}
               </div>
             </button>
           )}

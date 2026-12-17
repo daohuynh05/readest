@@ -29,6 +29,10 @@ export interface RsvpState {
 export interface RsvpPosition {
   cfi: string;
   wordText: string;
+  sentenceCfi?: string;
+  contextSnippet?: string;
+  wordIndex?: number;
+  updatedAt?: number;
 }
 
 export interface RsvpStopPosition {
@@ -42,6 +46,7 @@ export interface RsvpStopPosition {
 
 export interface RsvpStartChoice {
   hasSavedPosition: boolean;
+  savedSnippet?: string;
   hasSelection: boolean;
   selectionText?: string;
 }

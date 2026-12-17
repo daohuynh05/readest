@@ -85,6 +85,7 @@ export class RSVPController extends EventTarget {
   private countdown: number | null = null;
   // When the current run of playback began, for the warm-up ramp.
   private playbackStartTime: number | null = null;
+  private lastAutoSaveAt = 0;
   private cachedWords: { docIndex: number; doc: Document; words: RsvpWord[] } | null = null;
 
   // Slice 3a (#3235): externally-driven sync (e.g. TTS drives RSVP word display).
@@ -404,7 +405,60 @@ export class RSVPController extends EventTarget {
     return null;
   }
 
-  private savePositionToStorage(): void {
+  private buildContextSnippet(words: RsvpWord[], index: number): string {
+    const start = Math.max(0, index - 3);
+    const end = Math.min(words.length, index + 6);
+    return words
+      .slice(start, end)
+      .map((w) => w.text.trim())
+      .filter(Boolean)
+      .join(' ');
+  }
+
+  private findWordIndexByContext(
+    words: RsvpWord[],
+    contextSnippet: string,
+    wordText: string,
+    preferredIndex?: number,
+  ): number {
+    const tokens = contextSnippet
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.toLowerCase())
+      .filter(Boolean);
+    if (tokens.length < 2) return -1;
+
+    const normalizedWords = words.map((w) => w.text.trim().toLowerCase());
+    const targetWord = wordText.trim().toLowerCase();
+    const targetOffsetInSnippet = tokens.findIndex((t) => t === targetWord);
+    const offset = targetOffsetInSnippet >= 0 ? targetOffsetInSnippet : 0;
+
+    let bestMatch = -1;
+    let bestDistance = Infinity;
+
+    for (let i = 0; i <= normalizedWords.length - tokens.length; i++) {
+      let matched = true;
+      for (let j = 0; j < tokens.length; j++) {
+        if (normalizedWords[i + j] !== tokens[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const candidate = Math.min(words.length - 1, i + offset);
+        if (preferredIndex === undefined) return candidate;
+        const dist = Math.abs(candidate - preferredIndex);
+        if (dist < bestDistance) {
+          bestDistance = dist;
+          bestMatch = candidate;
+        }
+      }
+    }
+
+    return bestMatch;
+  }
+
+  private savePositionToStorage(sentenceCfi?: string): void {
     if (this.state.words.length === 0) return;
 
     const currentWord = this.state.words[this.state.currentIndex];
@@ -413,11 +467,32 @@ export class RSVPController extends EventTarget {
     const cfi = this.getCfiForWord(currentWord) || this.currentCfi;
     if (!cfi) return;
 
+    const contextSnippet = this.buildContextSnippet(this.state.words, this.state.currentIndex);
     const position: RsvpPosition = {
       cfi,
       wordText: currentWord.text,
+      contextSnippet,
+      wordIndex: this.state.currentIndex,
+      updatedAt: Date.now(),
+      ...(sentenceCfi ? { sentenceCfi } : {}),
     };
     localStorage.setItem(`${POSITION_KEY_PREFIX}${this.bookId}`, JSON.stringify(position));
+    this.lastAutoSaveAt = Date.now();
+  }
+
+  saveCurrentPosition(sentenceCfi?: string): void {
+    this.savePositionToStorage(sentenceCfi);
+  }
+
+  updateStoredSentenceCfi(sentenceCfi: string): void {
+    const existing = this.loadPositionFromStorage();
+    if (!existing) return;
+    const updated: RsvpPosition = {
+      ...existing,
+      sentenceCfi,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(`${POSITION_KEY_PREFIX}${this.bookId}`, JSON.stringify(updated));
   }
 
   private clearPositionFromStorage(): void {
@@ -440,6 +515,15 @@ export class RSVPController extends EventTarget {
         locationCfi: currentLocationCfi,
       });
       final = { cfi: stripCfiPath(currentLocationCfi), wordText: '' };
+    }
+
+    // If no chapter-mismatch override was requested, don't overwrite a newer local
+    // position (e.g. saved during pause/tab-hide) with an older cloud position.
+    if (!currentLocationCfi && position.updatedAt) {
+      const existing = this.loadPositionFromStorage();
+      if (existing?.updatedAt && existing.updatedAt > position.updatedAt) {
+        return;
+      }
     }
 
     const serialized = JSON.stringify(final);
@@ -573,9 +657,31 @@ export class RSVPController extends EventTarget {
         if (cfiIndex >= 0) {
           startIndex = cfiIndex;
         } else {
-          const textIndex = words.findIndex((w) => w.text === savedPosition.wordText);
-          if (textIndex >= 0) {
-            startIndex = textIndex;
+          const contextIndex = savedPosition.contextSnippet
+            ? this.findWordIndexByContext(
+                words,
+                savedPosition.contextSnippet,
+                savedPosition.wordText,
+                savedPosition.wordIndex,
+              )
+            : -1;
+          if (contextIndex >= 0) {
+            startIndex = contextIndex;
+          } else if (
+            typeof savedPosition.wordIndex === 'number' &&
+            savedPosition.wordIndex >= 0 &&
+            savedPosition.wordIndex < words.length
+          ) {
+            startIndex = savedPosition.wordIndex;
+          } else if (
+            !savedPosition.contextSnippet &&
+            savedPosition.wordText &&
+            savedPosition.wordText.trim().length >= 4
+          ) {
+            const textIndex = words.findIndex((w) => w.text === savedPosition.wordText);
+            if (textIndex >= 0) {
+              startIndex = textIndex;
+            }
           }
         }
       }
@@ -600,6 +706,7 @@ export class RSVPController extends EventTarget {
   }
 
   pause(): void {
+    this.savePositionToStorage();
     this.clearTimer();
     this.clearCountdown();
     this.playbackStartTime = null;
@@ -710,6 +817,7 @@ export class RSVPController extends EventTarget {
       new CustomEvent('rsvp-start-choice', {
         detail: {
           hasSavedPosition,
+          savedSnippet: savedPosition?.contextSnippet || savedPosition?.wordText || undefined,
           hasSelection,
           selectionText: selectionText?.trim(),
         } as RsvpStartChoice,
@@ -1441,6 +1549,13 @@ export class RSVPController extends EventTarget {
   }
 
   private emitStateChange(): void {
+    if (
+      this.state.active &&
+      this.state.words.length > 0 &&
+      Date.now() - this.lastAutoSaveAt >= 3000
+    ) {
+      this.savePositionToStorage();
+    }
     this.dispatchEvent(new CustomEvent('rsvp-state-change', { detail: this.currentState }));
   }
 

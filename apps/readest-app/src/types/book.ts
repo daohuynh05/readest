@@ -749,7 +749,14 @@ export interface BookConfig {
   location?: string; // CFI of the current location
   xpointer?: string; // XPointer of the current location (for Koreader interoperability)
   booknotes?: BookNote[];
-  rsvpPosition?: { cfi: string; wordText: string };
+  rsvpPosition?: {
+    cfi: string;
+    wordText: string;
+    sentenceCfi?: string;
+    contextSnippet?: string;
+    wordIndex?: number;
+    updatedAt?: number;
+  };
   searchConfig?: Partial<BookSearchConfig>;
   viewSettings?: Partial<ViewSettings>;
   /**
